@@ -483,6 +483,7 @@ type GenerateOptions = {
   integers?: string;
   decimal?: string;
   standalone?: boolean;
+  choiceTypes?: string;
   fetch?: boolean;
   frozen?: boolean;
   offline?: boolean;
@@ -582,6 +583,10 @@ const generate = async (filesOrDirs: string[], opts: GenerateOptions): Promise<v
   const decimal = opts.decimal ?? "number";
   if (decimal !== "number" && decimal !== "string") {
     throw new Error(`invalid --decimal mode: ${decimal} (expected "number" or "string")`);
+  }
+  const choiceTypes = opts.choiceTypes;
+  if (choiceTypes !== undefined && choiceTypes !== "xor") {
+    throw new Error(`invalid --choice-types mode: ${choiceTypes} (expected "xor")`);
   }
   if (opts.revalidate === true && opts.offline === true) {
     throw new Error("--revalidate and --offline cannot be used together");
@@ -683,6 +688,7 @@ const generate = async (filesOrDirs: string[], opts: GenerateOptions): Promise<v
     integers,
     decimal,
     standalone: opts.standalone === true,
+    ...(choiceTypes === "xor" && { choiceTypes: "xor" as const }),
   });
   reportWarnings(warnings);
 
@@ -827,6 +833,10 @@ const addGenerateOptions = (command: Command): Command =>
     .option(
       "--standalone",
       "Emit a self-contained module that imports only zod: no xmlRegistry metadata, no parseXml/serializeXml, helper checks inlined, and xs:choice enforced by generated refinements",
+    )
+    .option(
+      "--choice-types <mode>",
+      'Opt-in xs:choice typing: "xor" emits eligible flat, non-repeated choices as type-level xor unions and enforces them in schema refinements (default keeps optional fields)',
     )
     .option("--fetch", "Resolve remote imports/includes for local schema inputs")
     .option("--no-fetch", "Fetch only remote entry schemas; skip their remote imports/includes")

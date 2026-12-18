@@ -2,6 +2,7 @@
 // serialize surface. The compiler lives at `xsd-to-zod/compiler`; codegen
 // internals and build-time-only dependencies must not leak into this entry.
 
+export { choiceGroupIssues } from "./choiceCheck.js";
 export type { ParseXmlOptions, SerializeXmlOptions } from "./runtime.js";
 export { coerceXmlValue, parseXml, safeParseXml, serializeXml } from "./runtime.js";
 export type { QName } from "./types.js";

@@ -9,6 +9,25 @@ trimmed.
 runtime versions. If you cannot migrate yet, pin both generator and runtime to
 `@0.x` — that reproduces the old output and old runtime behavior.
 
+## Post-1.0 opt-in additions
+
+These are additive and do not change the default output; regenerate with the
+same generator version you run at runtime as usual.
+
+### `--choice-types xor`
+
+Eligible flat, non-repeated `xs:choice` groups can be emitted as type-level xor
+unions instead of optional fields (`--choice-types xor` or
+`{ choiceTypes: "xor" }` in `irToZod`). The generated schema gains a
+`.superRefine` enforcing the same rule `parseXml` uses, so direct `.parse()`
+rejects both/neither branches with the same message. Input aliases stay flat for
+`serializeXml`; optional groups also admit the all-absent shape; ineligible
+choices (nested, repeated, wildcard-bearing, over six branches, recursive
+types) fall back to the default shape with a generation warning and a comment
+in the artifact. The exported schema is cast to `z.ZodType<Output, Input>`,
+which erases `.shape` from its TypeScript type; `parseXml(..., { validate:
+false })` still bypasses the schema-level check.
+
 ## Coming from 0.4
 
 The 1.0 output shape is now the default and only shape:

@@ -13,6 +13,7 @@ import { withTempDirAsync } from "./helpers.js";
 // every public export change.
 
 const RUNTIME_EXPORTS = new Set([
+  "choiceGroupIssues",
   "coerceXmlValue",
   "parseXml",
   "safeParseXml",
@@ -175,6 +176,7 @@ const generatedImports = (source: string): string[] => {
 
 const ALL_HELPERS = new Set([
   "xmlRegistry",
+  "choiceGroupIssues",
   "coerceXmlValue",
   "xsdPattern",
   "xsdTotalDigits",
@@ -267,6 +269,7 @@ describe("public API surface", () => {
         { datatypes: "structured" as const },
         { integers: "bigint" as const },
         { decimal: "string" as const },
+        { choiceTypes: "xor" as const },
         { js: true },
       ];
       for (const mode of modes) {
