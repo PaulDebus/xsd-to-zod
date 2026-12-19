@@ -22,6 +22,40 @@ judgement part is the review itself.
 - Verdict: release-blocking | paper cuts | no findings
 ```
 
+## 2026-12-19 — choice discoverability and complex simpleContent xsi:type
+
+- Generator: xsd-to-zod@1.0.1
+- Commit: 01e631c (origin/main)
+- Fixtures: simple, inherited-choices
+- Findings:
+  - Easy: synthetic choice fields now carry a `/** One of: … */` comment
+    naming the branch element tags (default and `--standalone` output), so
+    `choice2` / `choice3` no longer need an XSD lookup. `#354` fix verified.
+  - Easy: every repeated choice collapses through extension (`choice` on
+    `Base`, `choice2` on `Node`, `choice3` on `Group`), matching the ISO 23387
+    probe. `Base` changed from parallel optionals to a collapsed `choice`
+    since the baseline — the shape-stability contract covers the fixture.
+  - Easy: constraint datatypes, attributes, value wrappers, date strings, and
+    imports typecheck with no casts; parse → serialize → re-parse round-trips
+    through the domain-model adapter.
+  - Awkward: a simple-typed slot instantiated with a complex simpleContent
+    `xsi:type` still parses as the scalar (`Note: "note"`). `lang` rides a
+    runtime side channel keyed by the parsed object: re-serializing the same
+    object keeps `xsi:type` and the attribute, but a rebuilt DTO (domain model
+    or JSON round-trip) drops them. Neither README nor the generated comment
+    says so. `#366`.
+  - Paper cut: modules with a complex type derived from `xs:string` start with
+    an undocumented lowercase helper, `const stringComplexXsiTypes: QName[] =
+    [...]`, while other hoisted helpers are PascalCase. Appears in unrelated
+    goldens too. `#367`.
+  - Awkward, already tracked: `choice` / `choice2` / `choice3` stay positional
+    and consumer code indexes them directly; semantic renames are `#365`,
+    generated factories are `#304`.
+- Issues:
+  - https://github.com/PaulDebus/xsd-to-zod/issues/366
+  - https://github.com/PaulDebus/xsd-to-zod/issues/367
+- Verdict: paper cuts; no release blockers.
+
 ## 2026-11-18 — baseline
 
 - Generator: xsd-to-zod@1.0.1
