@@ -2937,12 +2937,13 @@ const formatJsDoc = (text: string, indent = 0): string => {
 // One interface property line for a field, mirroring withCardinality:
 // optionality from minOccurs/choice, [] from maxOccurs, null from nillable,
 // literal types for fixed values. Attribute defaults make the zod output
-// non-optional (.default() fills absence).
-const tsFieldLine = (
+// TypeScript value type of a non-choice field (no optional/undefined suffix):
+// mirrors withCardinality's parsed output. Shared by flat interface properties
+// and xor-branch properties; `field.kind === "choice"` is handled by callers.
+const tsFieldValueType = (
   field: IrField,
   ir: XsdIr,
   ifaceName: ReadonlyMap<QName, string>,
-  forceOptional: boolean,
   dt: { usedTypes: Set<string> } | undefined,
   integers: IntegersMode,
   decimal: DecimalMode,
@@ -2951,36 +2952,6 @@ const tsFieldLine = (
 ): string => {
   let type: string;
   const polymorphicType = field.fixedValue === undefined ? polymorphicSlotType?.(field) : undefined;
-  if (field.kind === "choice") {
-    const choice = field.choiceArray;
-    if (choice === undefined) {
-      throw new Error("choice field without choice-array branch metadata");
-    }
-    const union = choice.branches
-      .map(
-        (branch) =>
-          `{ ${JSON.stringify(branch.tag)}: ${tsTypeOfTypeName(
-            branch.field.typeName,
-            ir,
-            ifaceName,
-            new Set(),
-            dt,
-            integers,
-            decimal,
-          )} }`,
-      )
-      .join(" | ");
-    type = field.maxOccurs === "unbounded" || field.maxOccurs > 1 ? tsArrayOf(union) : union;
-    const props = field.minOccurs === 0 || forceOptional ? "?" : "";
-    const optionalType = props === "?" ? " | undefined" : "";
-    // The synthetic key (`choice`, `choice2`, …) says nothing about the
-    // branches it holds, so name them in a doc comment above the property.
-    const comment = formatJsDoc(
-      `One of: ${choice.branches.map((branch) => branch.tag).join(", ")}`,
-      2,
-    );
-    return `${comment}\n  ${JSON.stringify(toFieldKey(field))}${props}: ${type}${optionalType};`;
-  }
   const wrapped =
     field.kind === "element" &&
     field.fixedValue === undefined &&
@@ -3050,6 +3021,65 @@ const tsFieldLine = (
   if (field.maxOccurs === "unbounded" || field.maxOccurs > 1) {
     type = tsArrayOf(type);
   }
+  return type;
+};
+
+// One interface property line for a field, mirroring withCardinality:
+// optionality from minOccurs/choice, [] from maxOccurs, null from nillable,
+// literal types for fixed values. Attribute defaults make the zod output
+// non-optional (.default() fills absence).
+const tsFieldLine = (
+  field: IrField,
+  ir: XsdIr,
+  ifaceName: ReadonlyMap<QName, string>,
+  forceOptional: boolean,
+  dt: { usedTypes: Set<string> } | undefined,
+  integers: IntegersMode,
+  decimal: DecimalMode,
+  membersByHead: ReadonlyMap<QName, ElementDef[]>,
+  polymorphicSlotType?: (field: IrField) => string | undefined,
+): string => {
+  let type: string;
+  if (field.kind === "choice") {
+    const choice = field.choiceArray;
+    if (choice === undefined) {
+      throw new Error("choice field without choice-array branch metadata");
+    }
+    const union = choice.branches
+      .map(
+        (branch) =>
+          `{ ${JSON.stringify(branch.tag)}: ${tsTypeOfTypeName(
+            branch.field.typeName,
+            ir,
+            ifaceName,
+            new Set(),
+            dt,
+            integers,
+            decimal,
+          )} }`,
+      )
+      .join(" | ");
+    type = field.maxOccurs === "unbounded" || field.maxOccurs > 1 ? tsArrayOf(union) : union;
+    const props = field.minOccurs === 0 || forceOptional ? "?" : "";
+    const optionalType = props === "?" ? " | undefined" : "";
+    // The synthetic key (`choice`, `choice2`, …) says nothing about the
+    // branches it holds, so name them in a doc comment above the property.
+    const comment = formatJsDoc(
+      `One of: ${choice.branches.map((branch) => branch.tag).join(", ")}`,
+      2,
+    );
+    return `${comment}\n  ${JSON.stringify(toFieldKey(field))}${props}: ${type}${optionalType};`;
+  }
+  type = tsFieldValueType(
+    field,
+    ir,
+    ifaceName,
+    dt,
+    integers,
+    decimal,
+    membersByHead,
+    polymorphicSlotType,
+  );
   const hasAttributeDefault =
     field.kind === "attribute" &&
     field.defaultValue !== undefined &&
@@ -3202,6 +3232,10 @@ export type IrToZodOptions = {
   // the XML runtime are gone, helper checks are inlined, and xs:choice is
   // enforced by generated refinements instead of parseXml.
   standalone?: boolean;
+  // Emit eligible flat xs:choice groups as type-level xor unions and enforce
+  // those groups in the schema's own refinement. Omitting it keeps optional
+  // flat fields and runtime-walker-only choice validation.
+  choiceTypes?: "xor";
 };
 
 export const irToZod = (
@@ -3582,9 +3616,9 @@ export const irToZod = (
     return metaConst;
   };
   const standaloneChoicesByType = new Map<QName, string>();
+  const choicesBodyByType = new Map<QName, string>();
   {
     const fieldsEntriesByType = new Map<QName, string[]>();
-    const choicesBodyByType = new Map<QName, string>();
     for (const t of Object.values(ir.complexTypes)) {
       const choiceArrays = choiceArraysFor(t);
       const { fieldsEntries, choicesBody } = fieldsMetaFor(
@@ -4011,6 +4045,23 @@ export const irToZod = (
     return `.superRefine((val, ctx) => { for (const message of choiceGroupIssues(${choices}, (val as Record<string, unknown>))) { ctx.addIssue({ code: "custom", message }); } })`;
   };
 
+  // Registry-backed xor types carry the same pure checker as a schema-level
+  // refinement for their xor groups, so direct .parse() is as strict as
+  // parseXml and z.infer matches runtime truth.
+  const xorChoiceCheck = (complexType: ComplexTypeDef): string => {
+    if (!xorEnabled || standalone) {
+      return "";
+    }
+    const choices = xorMetaJsonByType.get(complexType.name);
+    if (choices === undefined) {
+      return "";
+    }
+    usedHelpers.add("choiceGroupIssues");
+    return `.superRefine((val, ctx) => { for (const message of choiceGroupIssues(${choices}, (val as Record<string, unknown>))) { ctx.addIssue({ code: "custom", message }); } })`;
+  };
+  const choiceCheckFor = (complexType: ComplexTypeDef): string =>
+    standalone ? standaloneChoiceCheck(complexType) : xorChoiceCheck(complexType);
+
   // Which extension-derived types can emit `.extend({ own props })` over the
   // base shape. The merge flattens extension into one field list, so prove
   // the derived list is exactly the base list plus own fields: property
@@ -4159,6 +4210,149 @@ export const irToZod = (
     }
   }
 
+  // Choice xor narrowing (choiceTypes: "xor"): eligible flat choices become
+  // type-level unions and gain a schema-level refinement enforcing the same
+  // rule the parseXml walker checks. Derive both from the emitted choice
+  // metadata and choiceBranchMap so type, schema and walker cannot drift.
+  const xorEnabled = opts?.choiceTypes === "xor" && opts?.js !== true;
+  type XorBranchPlan = { key: string; field: IrField };
+  type XorGroupPlan = {
+    group: string;
+    required: boolean;
+    branches: XorBranchPlan[];
+  };
+  type XorTypePlan = { groups: XorGroupPlan[] };
+  const xorPlanByType = new Map<QName, XorTypePlan>();
+  const xorMetaJsonByType = new Map<QName, string>();
+  const choiceTypeWarnings: string[] = [];
+  const choiceTypeComments = new Map<QName, string[]>();
+  if (xorEnabled) {
+    for (const complexType of Object.values(ir.complexTypes)) {
+      const groups = multiBranchGroups(complexType);
+      if (groups.size === 0) {
+        continue;
+      }
+      const choicesBody = choicesBodyByType.get(complexType.name);
+      const metaMap =
+        choicesBody === undefined
+          ? ({} as Record<string, XmlChoiceMeta>)
+          : (JSON.parse(choicesBody) as Record<string, XmlChoiceMeta>);
+      const fields = emissionFields(complexType);
+      const fieldSet = new Set(fields);
+      const planned: XorGroupPlan[] = [];
+      for (const group of groups) {
+        const branchMap = choiceBranchMap(complexType, group);
+        const flags = choiceFlags(complexType, group);
+        let reason: string | undefined;
+        if (recursiveTypes.has(complexType.name)) {
+          reason = "recursive type";
+        } else if (flags.repeated) {
+          reason = "repeated choice";
+        } else if ((complexType.wildcards ?? []).some((w) => w.choiceGroup === group)) {
+          reason = "wildcard branch";
+        } else if (
+          complexType.choiceGroupGuards?.[group] !== undefined ||
+          Object.values(complexType.choiceGroupGuards ?? {}).some((g) => g.group === group)
+        ) {
+          reason = "nested choice group";
+        } else if (branchMap.size > 6) {
+          reason = `${branchMap.size} branches exceed the cap of 6`;
+        } else {
+          const branches: XorBranchPlan[] = [];
+          const seenKeys = new Set<string>();
+          for (const [, branchFields] of branchMap) {
+            if (branchFields.length !== 1) {
+              reason = "branch is not a single element field";
+              break;
+            }
+            const field = branchFields[0] as IrField;
+            if (!fieldSet.has(field)) {
+              reason = "branch field is merged with another field";
+              break;
+            }
+            const key = toFieldKey(field);
+            if (seenKeys.has(key)) {
+              reason = "duplicate branch keys";
+              break;
+            }
+            seenKeys.add(key);
+            branches.push({ key, field });
+          }
+          if (reason === undefined) {
+            planned.push({ group, required: flags.required, branches });
+            continue;
+          }
+        }
+        choiceTypeWarnings.push(
+          `[choice-types] ${complexType.name}: choice group ${group} is not xor-narrowed (${reason}); keeping the default shape`,
+        );
+        const comments = choiceTypeComments.get(complexType.name) ?? [];
+        comments.push(`choice group ${group} is not xor-narrowed: ${reason}.`);
+        choiceTypeComments.set(complexType.name, comments);
+      }
+      if (planned.length > 0) {
+        xorPlanByType.set(complexType.name, { groups: planned });
+        const checkMeta: Record<string, XmlChoiceMeta> = {};
+        for (const plan of planned) {
+          const meta = metaMap[plan.group];
+          if (meta !== undefined) {
+            checkMeta[plan.group] = meta;
+          }
+        }
+        if (Object.keys(checkMeta).length > 0) {
+          xorMetaJsonByType.set(complexType.name, JSON.stringify(checkMeta));
+        }
+      }
+    }
+  }
+  const xorRawNameByType = new Map<QName, string>();
+  for (const name of xorPlanByType.keys()) {
+    const schemaName = constName.get(name);
+    if (schemaName === undefined) {
+      throw new Error(`Missing schema const name for xor type ${name}`);
+    }
+    xorRawNameByType.set(name, alloc(`${schemaName}Raw`));
+  }
+  // An extension-derived xor type reuses its xor base with an intersection so
+  // it does not repeat the narrowed branch union.
+  const xorBaseFor = new Map<QName, QName>();
+  if (xorEnabled) {
+    for (const complexType of Object.values(ir.complexTypes)) {
+      if (!xorPlanByType.has(complexType.name)) {
+        continue;
+      }
+      const baseName = complexType.baseType;
+      if (
+        baseName === undefined ||
+        baseName === complexType.name ||
+        !xorPlanByType.has(baseName) ||
+        !ifaceName.has(baseName)
+      ) {
+        continue;
+      }
+      const base = ir.complexTypes[baseName];
+      if (base === undefined) {
+        continue;
+      }
+      const baseFields = emissionFields(base);
+      const derivedFields = emissionFields(complexType);
+      if (baseFields.length === 0 || baseFields.length > derivedFields.length) {
+        continue;
+      }
+      if (
+        !baseFields.every((field, i) => toFieldKey(field) === toFieldKey(derivedFields[i] ?? field))
+      ) {
+        continue;
+      }
+      const baseKeys = new Set(baseFields.map(toFieldKey));
+      const ownFields = derivedFields.slice(baseFields.length);
+      if (ownFields.some((field) => baseKeys.has(toFieldKey(field)))) {
+        continue;
+      }
+      xorBaseFor.set(complexType.name, baseName);
+    }
+  }
+
   // Interfaces first: exported so consumers can name the inferred types, and
   // the const annotations below refer to them. js mode has no type level.
   // Each interface is paired with an input alias for hand-building data:
@@ -4166,6 +4360,7 @@ export const irToZod = (
   // Recursive types keep their const annotation (circular inference), which
   // erases the input side — no alias is emitted for them rather than one
   // that degrades to unknown.
+  const inputAliasNameByType = new Map<QName, string>();
   if (!opts?.js) {
     const ifaceLineCache = new Map<QName, string[]>();
     const ifaceFieldLines = (complexType: ComplexTypeDef): string[] => {
@@ -4193,10 +4388,15 @@ export const irToZod = (
     };
     // Same prefix proof as the object shapes: an extension-derived interface
     // can `extends` its base instead of repeating the inherited properties.
+    // Xor types cannot be extended (their declaration is a union/intersection),
+    // so they are excluded from this interface merge optimization.
     const interfaceBase = new Map<QName, QName>();
     for (const complexType of Object.values(ir.complexTypes)) {
       const baseName = complexType.baseType;
       if (baseName === undefined || baseName === complexType.name || !ifaceName.has(baseName)) {
+        continue;
+      }
+      if (xorPlanByType.has(baseName) || xorPlanByType.has(complexType.name)) {
         continue;
       }
       const base = ir.complexTypes[baseName];
@@ -4218,6 +4418,88 @@ export const irToZod = (
       }
       interfaceBase.set(complexType.name, baseName);
     }
+    const polymorphicTypeFor = (field: IrField): string | undefined =>
+      polymorphicVariants(field) === undefined ? undefined : tsVariantUnionType(field.typeName);
+    const xorTypeExpression = (complexType: ComplexTypeDef, plan: XorTypePlan): string => {
+      const fields = emissionFields(complexType);
+      const lines = ifaceFieldLines(complexType);
+      const lineByField = new Map<IrField, string>();
+      for (const [i, field] of fields.entries()) {
+        lineByField.set(field, lines[i] ?? "");
+      }
+      const baseName = xorBaseFor.get(complexType.name);
+      const baseFields =
+        baseName === undefined ? [] : emissionFields(ir.complexTypes[baseName] as ComplexTypeDef);
+      const baseFieldCount = baseFields.length;
+      const ownFields = fields.slice(baseFieldCount);
+      const ownFieldSet = new Set(ownFields);
+      const xorFieldSet = new Set<IrField>();
+      for (const group of plan.groups) {
+        for (const branch of group.branches) {
+          xorFieldSet.add(branch.field);
+        }
+      }
+      const baseProps = ownFields.filter((field) => !xorFieldSet.has(field));
+      const parts: string[] = [];
+      if (baseProps.length > 0) {
+        const props = baseProps
+          .map((field) => {
+            const line = lineByField.get(field) ?? "";
+            const comment = fieldKeyComments.get(field);
+            return comment === undefined ? line : `  // ${comment}\n${line}`;
+          })
+          .join("\n");
+        parts.push(`{\n${props}\n}`);
+      }
+      for (const group of plan.groups) {
+        // Groups inherited whole from an xor base live in the base type.
+        if (
+          baseName !== undefined &&
+          group.branches.every((branch) => !ownFieldSet.has(branch.field))
+        ) {
+          continue;
+        }
+        const variants: string[] = group.branches.map((branch) => {
+          const valueType = tsFieldValueType(
+            branch.field,
+            ir,
+            ifaceName,
+            datatypeCtx,
+            integers,
+            decimal,
+            membersByHead,
+            polymorphicTypeFor,
+          );
+          const comment = fieldKeyComments.get(branch.field);
+          const doc = branch.field.description ? `${formatJsDoc(branch.field.description)} ` : "";
+          const props = [
+            `${doc}${JSON.stringify(branch.key)}: ${valueType};`,
+            ...group.branches
+              .filter((other) => other.key !== branch.key)
+              .map((other) => `${JSON.stringify(other.key)}?: never;`),
+          ].join(" ");
+          return `{ ${comment === undefined ? "" : `// ${comment}\n`}${props} }`;
+        });
+        if (!group.required) {
+          variants.push(
+            `{ ${group.branches.map((branch) => `${JSON.stringify(branch.key)}?: never`).join("; ")} }`,
+          );
+        }
+        const unionBody = variants
+          .map((variant, i) => `  ${variant}${i < variants.length - 1 ? " |" : ""}`)
+          .join("\n");
+        parts.push(`(\n${unionBody}\n)`);
+      }
+      if (parts.length === 0) {
+        return baseName === undefined
+          ? "Record<string, never>"
+          : (ifaceName.get(baseName) ?? "unknown");
+      }
+      if (baseName === undefined) {
+        return parts.join(" & ");
+      }
+      return `${ifaceName.get(baseName) ?? "unknown"} & ${parts.join(" & ")}`;
+    };
     for (const complexType of Object.values(ir.complexTypes)) {
       claimTypeName(complexType.name);
       const baseName = interfaceBase.get(complexType.name);
@@ -4240,27 +4522,40 @@ export const irToZod = (
           ? "\n  [key: string]: unknown;"
           : "";
       const jsDoc = complexType.description ? `${formatJsDoc(complexType.description, 0)}\n` : "";
+      const choiceComments = (choiceTypeComments.get(complexType.name) ?? [])
+        .map((comment) => `// ${comment}\n`)
+        .join("");
       const iface = ifaceName.get(complexType.name);
       const inheritance = baseName === undefined ? "" : ` extends ${ifaceName.get(baseName)}`;
+      const xorPlan = xorPlanByType.get(complexType.name);
       // Recursive consts keep the explicit z.ZodType annotation, which pins
       // z.input to unknown — emitting an In alias would lie about the shape,
       // so the alias is omitted with the reason recorded in the artifact.
-      const inputAlias = recursiveTypes.has(complexType.name)
-        ? `// No ${iface}In alias: ${iface}Schema keeps an explicit z.ZodType annotation to break circular inference, so z.input would degrade to unknown.`
-        : `export type ${alloc(`${iface}In`)} = z.input<typeof ${constName.get(complexType.name)}>;`;
+      let inputAlias: string;
+      if (recursiveTypes.has(complexType.name)) {
+        inputAlias = `// No ${iface}In alias: ${iface}Schema keeps an explicit z.ZodType annotation to break circular inference, so z.input would degrade to unknown.`;
+      } else {
+        const inputAliasName = alloc(`${iface}In`);
+        inputAliasNameByType.set(complexType.name, inputAliasName);
+        const targetConst =
+          xorRawNameByType.get(complexType.name) ?? constName.get(complexType.name);
+        inputAlias = `export type ${inputAliasName} = z.input<typeof ${targetConst}>;`;
+      }
       // Memberless declarations become aliases: an empty `interface` is
       // equivalent to its supertype (or an empty object), and linters reject
       // both forms in generated output.
-      const declaration =
-        props.length === 0 && indexSignature.length === 0
-          ? inheritance !== "" && baseName !== undefined
-            ? `${jsDoc}export type ${iface} = ${ifaceName.get(baseName)};`
-            : `${jsDoc}export type ${iface} = Record<string, never>;`
-          : `${jsDoc}export interface ${iface}${inheritance} {\n${props}${indexSignature}\n}`;
+      const declBody =
+        xorPlan === undefined
+          ? props.length === 0 && indexSignature.length === 0
+            ? inheritance !== "" && baseName !== undefined
+              ? `export type ${iface} = ${ifaceName.get(baseName)};`
+              : `export type ${iface} = Record<string, never>;`
+            : `export interface ${iface}${inheritance} {\n${props}${indexSignature}\n}`
+          : `export type ${iface} = ${xorTypeExpression(complexType, xorPlan)};`;
+      const declaration = `${jsDoc}${choiceComments}${declBody}`;
       schemaLines.push(withNamingComment(complexType.name, declaration), inputAlias);
     }
   }
-
   for (const simpleType of sortedSimpleTypes) {
     claimTypeName(simpleType.name);
     const descriptor = simpleTypeMeta(simpleType.name, ir);
@@ -4366,6 +4661,20 @@ export const irToZod = (
     }
   }
 
+  const complexExportDecl = (
+    complexType: ComplexTypeDef,
+    expression: string,
+    annotation: string,
+  ): string => {
+    const schemaName = constName.get(complexType.name);
+    const rawName = xorRawNameByType.get(complexType.name);
+    if (rawName === undefined) {
+      return `export const ${schemaName}${annotation} = ${expression};`;
+    }
+    const iface = ifaceName.get(complexType.name) ?? "unknown";
+    const inputName = inputAliasNameByType.get(complexType.name) ?? "unknown";
+    return `const ${rawName} = ${expression};\nexport const ${schemaName} = ${rawName} as unknown as z.ZodType<${iface}, ${inputName}>;`;
+  };
   for (const complexType of Object.values(ir.complexTypes)) {
     schemaLines.push(...hoistedLinesFor(complexType.name));
     const annotation =
@@ -4380,16 +4689,14 @@ export const irToZod = (
       }
       // Family member: the object shape lives in its own const (shared with
       // the xsiType variant below); the named const stays a lazy wrapper.
+      const expression = registered(
+        `z.lazy(() => ${shapeName}${check})${choiceCheckFor(complexType)}`,
+        complexType.description,
+        standalone ? "" : metaConstFor(complexType.name),
+        standalone,
+      );
       schemaLines.push(
-        withNamingComment(
-          complexType.name,
-          `export const ${constName.get(complexType.name)}${annotation} = ${registered(
-            `z.lazy(() => ${shapeName}${check})${standaloneChoiceCheck(complexType)}`,
-            complexType.description,
-            standalone ? "" : metaConstFor(complexType.name),
-            standalone,
-          )};`,
-        ),
+        withNamingComment(complexType.name, complexExportDecl(complexType, expression, annotation)),
       );
       continue;
     }
@@ -4398,16 +4705,14 @@ export const irToZod = (
         ? `${complexType.wildcards && complexType.wildcards.length > 0 ? "z.looseObject" : "z.object"}({${objectPropsExpr(complexType, false)}})${check}`
         : `${shapeName}${check}`;
 
+    const expression = registered(
+      `z.lazy(() => ${shape})${choiceCheckFor(complexType)}`,
+      complexType.description,
+      `{ ${metaBodyFor(complexType.name)} }`,
+      standalone,
+    );
     schemaLines.push(
-      withNamingComment(
-        complexType.name,
-        `export const ${constName.get(complexType.name)}${annotation} = ${registered(
-          `z.lazy(() => ${shape})${standaloneChoiceCheck(complexType)}`,
-          complexType.description,
-          `{ ${metaBodyFor(complexType.name)} }`,
-          standalone,
-        )};`,
-      ),
+      withNamingComment(complexType.name, complexExportDecl(complexType, expression, annotation)),
     );
   }
 
@@ -4446,7 +4751,7 @@ export const irToZod = (
     }
     const discriminant = JSON.stringify(complexType.name);
     schemaLines.push(
-      `const ${variantConstName.get(complexType.name)} = ${objectConstName.get(complexType.name)}.extend({ "xsiType": z.literal(${discriminant}) })${optionalUnitsCheck(complexType, opts?.js === true)}${standaloneChoiceCheck(complexType)}${standalone ? "" : `.register(xmlRegistry, ${metaConstFor(complexType.name)})`};`,
+      `const ${variantConstName.get(complexType.name)} = ${objectConstName.get(complexType.name)}.extend({ "xsiType": z.literal(${discriminant}) })${optionalUnitsCheck(complexType, opts?.js === true)}${choiceCheckFor(complexType)}${standalone ? "" : `.register(xmlRegistry, ${metaConstFor(complexType.name)})`};`,
     );
   }
   for (const complexType of Object.values(ir.complexTypes)) {
@@ -4460,7 +4765,7 @@ export const irToZod = (
       ? `z.literal(${discriminant}).default(${discriminant})`
       : `z.literal(${discriminant}).optional()`;
     schemaLines.push(
-      `const ${declaredVariantConstName.get(typeName)} = ${objectConstName.get(typeName)}.extend({ "xsiType": ${xsiTypeProp} })${optionalUnitsCheck(complexType, opts?.js === true)}${standaloneChoiceCheck(complexType)}${standalone ? "" : `.register(xmlRegistry, ${metaConstFor(typeName)})`};`,
+      `const ${declaredVariantConstName.get(typeName)} = ${objectConstName.get(typeName)}.extend({ "xsiType": ${xsiTypeProp} })${optionalUnitsCheck(complexType, opts?.js === true)}${choiceCheckFor(complexType)}${standalone ? "" : `.register(xmlRegistry, ${metaConstFor(typeName)})`};`,
     );
     const derived = variants
       .slice(1)
@@ -4631,6 +4936,7 @@ export const irToZod = (
       (f) =>
         `[naming-collision] ${f.typeName}: attribute "${clarkToLocal(f.field.qname)}" keeps its "@" key because the bare key "${f.wanted}" is already taken in the type`,
     ),
+    ...choiceTypeWarnings,
   ];
   return { schemas: `${schemaLines.join("\n")}\n`, warnings };
 };

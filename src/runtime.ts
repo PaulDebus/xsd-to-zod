@@ -4223,11 +4223,17 @@ export const safeParseXml = <S extends z.ZodType>(
   }
   const choiceIssues = walk?.issues ?? [];
   if (!result.success) {
+    // Xor-narrowed types enforce their choice groups in the schema itself, so
+    // schema.safeParse can report the same message the walker collected.
+    const issueKey = (issue: { message: string; path: readonly PropertyKey[] }): string =>
+      `${issue.message}\u0000${issue.path.map(String).join("\u0001")}`;
+    const schemaKeys = new Set(result.error.issues.map(issueKey));
+    const extraChoiceIssues = choiceIssues.filter((issue) => !schemaKeys.has(issueKey(issue)));
     return {
       success: false,
       error:
-        choiceIssues.length > 0
-          ? new z.ZodError([...result.error.issues, ...choiceIssues])
+        extraChoiceIssues.length > 0
+          ? new z.ZodError([...result.error.issues, ...extraChoiceIssues])
           : result.error,
     };
   }

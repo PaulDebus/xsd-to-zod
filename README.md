@@ -222,6 +222,7 @@ npx xsd-to-zod generate schema.xsd -o src/generated --format
 | `--integers <mode>` | `number` (default) maps the `xs:integer` family to `z.number().int()` — JSON-safe, exact below 2⁵³ (larger values are rejected, and the 64-bit `long`/`unsignedLong` outer bounds cannot be expressed and are dropped); `bigint` maps them to `z.bigint()`, exact at any magnitude, but `JSON.stringify` throws on parsed data containing them |
 | `--decimal <mode>` | `number` (default) maps `xs:decimal` to `z.number()` (float64) — exact only to ~16 significant digits; `string` keeps the exact canonical decimal lexical (leading/trailing zeros normalized, never rounded), so arbitrary-precision financial amounts round-trip losslessly. Facets (`totalDigits`, `fractionDigits`, order bounds, enums) are checked against the exact lexical in both modes |
 | `--standalone` | Emit a self-contained module that imports only `zod`: no `xmlRegistry` metadata and no `xsd-to-zod` import, with helper checks inlined and `xs:choice` enforced by generated refinements. `parseXml`/`serializeXml` are unavailable for these schemas; value-space facets that need the original XML lexical (e.g. `xs:decimal` order/digit facets) are not enforced |
+| `--choice-types <mode>` | Opt-in `xs:choice` typing: `xor` emits eligible flat, non-repeated choices as type-level xor unions and enforces them in the schema's own refinement, so direct `.parse()` matches `parseXml`. Default keeps optional flat fields. Ineligible choices (nested, repeated, wildcard-bearing, over 6 branches, recursive types) fall back unchanged with a warning and a generated comment |
 | `--fetch` | Resolve remote imports/includes from local schema inputs. Remote entry URLs always fetch; local inputs never use the network without this flag |
 | `--no-fetch` | Fetch only a remote entry schema and skip its remote imports/includes |
 | `--frozen` | Verify every cached or fetched remote schema against `xsd-to-zod.lock.json`; fail on missing entries or drift and never update the lockfile |
@@ -248,6 +249,27 @@ the specific unsupported feature; use the default runtime-backed output when
 those matter. Those schemas are still valid reusable Zod schemas (`z.infer`,
 `.parse`, fragment validation), just with a smaller feature set than the default
 output.
+
+### Type-level exclusivity for choices
+
+By default a single-occurrence `xs:choice` emits optional flat fields; exclusivity is enforced by `parseXml`, while TypeScript still allows zero or several branches. Generate with `--choice-types xor` (or `{ choiceTypes: "xor" }` in the compiler API) to make the type honest for eligible flat, non-repeated, wildcard-free choices of up to six branches:
+
+```ts
+// Before
+export interface PaymentType {
+  "amount": number;
+  "card"?: string | undefined;
+  "iban"?: string | undefined;
+}
+
+// With --choice-types xor
+export type PaymentType = { "amount": number } & (
+  { "card": string; "iban"?: never } |
+  { "iban": string; "card"?: never }
+);
+```
+
+Then `{ amount, card, iban }` and a missing branch fail `tsc`, the optional-group form also admits `{}`, and the generated schema adds `.superRefine(...)` so `PaymentTypeSchema.parse()` rejects the same documents `parseXml` rejects. The `*In` input type stays flat for `serializeXml` and partial construction. Ineligible choices (nested, repeated, wildcard-bearing, over the six-branch cap, or on recursive types) keep the default shape, warn at generation time, and leave a comment in the artifact. A type extending an xor base emits `export type Derived = Base & { ... }`. The exported schema is cast to `z.ZodType<Output, Input>`, which erases `.shape` from its TypeScript type (runtime is unaffected); `parseXml(..., { validate: false })` still bypasses the schema-level check.
 
 Successful fetches write `xsd-to-zod.lock.json` in the current directory and populate the user cache; commit the lockfile for reviewable, reproducible remote schemas. Use `--frozen` in CI and `--offline` when network access is unavailable. Entries record the requested URL, final post-redirect URL, SHA-256 digest, fetch timestamp, and optional ETag:
 
